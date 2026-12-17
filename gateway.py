@@ -1,13 +1,36 @@
 import httpx
 from fastapi import FastAPI,Response, Request
 import redis.asyncio as redis
+import time
 
 LUA_SCRIPT="""
-    local count=redis.call("INCR",KEYS[1])
-    if count==1 then
-        redis.call("EXPIRE",KEYS[1],ARGV[1])
+    local bucket= redis.call("HMGET",KEYS[1],"tokens","last_refil")
+    local tokens= tonumber(bucket[1])
+    local last_refil= tonumber(bucket[2])
+
+    local capacity= tonumber(ARGV[1])
+    local refil_rate= tonumber(ARGV[2])
+    local now= tonumber(ARGV[3])
+    
+    if tokens==nil then
+        tokens=capacity
+        last_refil=now
+    else
+        local elapsed= math.max(0, now-last_refil)
+        tokens= math.min(capacity, tokens+elapsed*refil_rate)
+        last_refil=now
     end
-    return count
+
+    local allowed=0
+    if tokens >=1 then
+        tokens=tokens-1
+        allowed=1
+    end
+
+    redis.call("HMSET", KEYS[1], "tokens", tokens, "last_refil", last_refil)
+    redis.call("EXPIRE", KEYS[1], 60)
+
+    return allowed    
     """
 
 app=FastAPI()
@@ -20,9 +43,9 @@ async def forward_request(path:str, request:Request):
     key=f"rate_limit:{client_ip}"
 
     
-    count=await rate_limit_script(keys=[key], args=[60])
     
-    if count>5 :
+    allowed=await rate_limit_script(keys=[key],args=[5, 0.5, time.time()])
+    if allowed==0:
         return Response(
             content="Too Many Requests",
             status_code=429
